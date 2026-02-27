@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Regex Torture Tester</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 24px; max-width: 1100px; }
+    h1 { margin: 0 0 10px; }
+    .grid { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+    .grid > div { display: flex; flex-direction: column; gap: 6px; }
+    label { font-weight: 600; }
+    textarea, input, select {
+      font: inherit; padding: 10px; border: 1px solid #ccc; border-radius: 10px;
+    }
+    textarea { min-height: 90px; resize: vertical; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+    button {
+      font: inherit; padding: 10px 14px; border-radius: 12px;
+      border: 1px solid #222; background: #222; color: #fff; cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .hint { color: #555; font-size: 0.95rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    th, td { border-bottom: 1px solid #e6e6e6; padding: 10px; text-align: left; }
+    th { background: #fafafa; position: sticky; top: 0; }
+    .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.9rem; }
+    .ok { background: #e8fff0; color: #066d2b; }
+    .bad { background: #ffecec; color: #8a0a0a; }
+    .warn { background: #fff7e6; color: #7a4b00; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .footer { margin-top: 18px; color: #666; font-size: 0.95rem; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>Regex Torture Tester 🧪</h1>
+  <div class="hint">
+    Runs each test in a <b>Web Worker</b> and kills it if it exceeds your timeout.
+    Great for spotting regexes that scale badly with long URLs.
+  </div>
+
+  <div class="grid" style="margin-top:16px;">
+    <div>
+      <label for="pattern">Regex pattern</label>
+      <textarea id="pattern" class="mono">([A-Za-z0-9.-]*\.)?myview\.stoke\.gov\.uk/?</textarea>
+      <div class="hint">
+        Tip: JS regex doesn’t use PCRE steps like regex101. This app uses time as the “uh-oh meter”.
+      </div>
+    </div>
+
+    <div>
+      <label for="input">Example URL / input (will be padded)</label>
+      <textarea id="input" class="mono">https://myview.stoke.gov.uk/</textarea>
+      <div class="hint">
+        Padding adds trailing “a” characters to reach each target length.
+      </div>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:14px;">
+    <div>
+      <label for="flags">Flags</label>
+      <input id="flags" class="mono" value="i" placeholder="e.g. i, m, s" />
+      <div class="hint">Common: <span class="mono">i</span> case-insensitive.</div>
+    </div>
+
+    <div>
+      <label for="mode">Match mode</label>
+      <select id="mode">
+        <option value="search" selected>search (like /pattern/.test(text))</option>
+        <option value="match">match (returns match info)</option>
+      </select>
+      <div class="hint">Search is fastest and closer to “does it match?”</div>
+    </div>
+
+    <div>
+      <label for="timeout">Timeout per test (ms)</label>
+      <input id="timeout" type="number" value="200" min="1" />
+      <div class="hint">If it hits this, we terminate the worker.</div>
+    </div>
+
+    <div style="flex: 1;">
+      <label for="lengths">Lengths to test</label>
+      <input id="lengths" class="mono" value="1000,2000,3000,4000" />
+      <div class="hint">Comma-separated.</div>
+    </div>
+
+    <button id="runBtn">Run tests</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div id="anchoredHint" class="hint" style="margin-top:10px;"></div>
+
+  <table aria-label="results table">
+    <thead>
+      <tr>
+        <th style="width:120px;">Length</th>
+        <th style="width:110px;">Matched</th>
+        <th style="width:140px;">Time (ms)</th>
+        <th style="width:120px;">Timed out</th>
+        <th>Error</th>
+      </tr>
+    </thead>
+    <tbody id="resultsBody"></tbody>
+  </table>
+
+  <div class="footer">
+    If you want “steps” like regex101: that’s PCRE instrumentation. This app is “runtime-based” and still catches the same class of problems (catastrophic backtracking).
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  const runBtn = $("runBtn");
+  const stopBtn = $("stopBtn");
+  const resultsBody = $("resultsBody");
+  const anchoredHint = $("anchoredHint");
+
+  let cancelled = false;
+
+  function padToLength(base, targetLen) {
+    if (base.length >= targetLen) return base.slice(0, targetLen);
+    return base + "a".repeat(targetLen - base.length);
+  }
+
+  function addRow({ length, matched, elapsedMs, timedOut, error }) {
+    const tr = document.createElement("tr");
+
+    const tdLen = document.createElement("td");
+    tdLen.textContent = String(length);
+    tr.appendChild(tdLen);
+
+    const tdMatch = document.createElement("td");
+    tdMatch.innerHTML = matched
+      ? `<span class="pill ok">true</span>`
+      : `<span class="pill bad">false</span>`;
+    tr.appendChild(tdMatch);
+
+    const tdTime = document.createElement("td");
+    tdTime.textContent = elapsedMs != null ? elapsedMs.toFixed(2) : "";
+    tdTime.className = "mono";
+    tr.appendChild(tdTime);
+
+    const tdTO = document.createElement("td");
+    tdTO.innerHTML = timedOut
+      ? `<span class="pill warn">yes</span>`
+      : `<span class="pill ok">no</span>`;
+    tr.appendChild(tdTO);
+
+    const tdErr = document.createElement("td");
+    tdErr.textContent = error || "";
+    tdErr.className = "mono";
+    tr.appendChild(tdErr);
+
+    resultsBody.appendChild(tr);
+  }
+
+  function clearTable() {
+    resultsBody.innerHTML = "";
+  }
+
+  function parseLengths(csv) {
+    return csv
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean)
+      .map(n => Number(n))
+      .filter(n => Number.isFinite(n) && n > 0)
+      .sort((a,b)=>a-b);
+  }
+
+  function workerTestOnce({ pattern, flags, text, mode, timeoutMs }) {
+    return new Promise((resolve) => {
+      const worker = new Worker("./worker.js", { type: "module" });
+
+      const killTimer = setTimeout(() => {
+        worker.terminate();
+        resolve({
+          matched: false,
+          elapsedMs: timeoutMs,
+          timedOut: true,
+          error: "TIMEOUT"
+        });
+      }, timeoutMs);
+
+      worker.onmessage = (ev) => {
+        clearTimeout(killTimer);
+        worker.terminate();
+        resolve(ev.data);
+      };
+
+      worker.onerror = (err) => {
+        clearTimeout(killTimer);
+        worker.terminate();
+        resolve({
+          matched: false,
+          elapsedMs: 0,
+          timedOut: false,
+          error: err.message || "Worker error"
+        });
+      };
+
+      worker.postMessage({ pattern, flags, text, mode });
+    });
+  }
+
+  function showAnchoredHint(pattern) {
+    const trimmed = pattern.trim();
+    if (!trimmed.startsWith("^")) {
+      anchoredHint.innerHTML =
+        `Heads-up: your regex is <b>not anchored</b> with <span class="mono">^</span>. ` +
+        `Unanchored patterns often scale badly because the engine tries many start positions.`;
+    } else {
+      anchoredHint.textContent = "";
+    }
+  }
+
+  async function run() {
+    cancelled = false;
+    runBtn.disabled = true;
+    stopBtn.disabled = false;
+    clearTable();
+
+    const pattern = $("pattern").value;
+    const input = $("input").value;
+    const flags = $("flags").value;
+    const mode = $("mode").value;
+    const timeoutMs = Number($("timeout").value || 200);
+    const lengths = parseLengths($("lengths").value);
+
+    showAnchoredHint(pattern);
+
+    for (const L of lengths) {
+      if (cancelled) break;
+
+      const text = padToLength(input, L);
+      const result = await workerTestOnce({ pattern, flags, text, mode, timeoutMs });
+
+      addRow({
+        length: L,
+        matched: !!result.matched,
+        elapsedMs: result.elapsedMs ?? 0,
+        timedOut: !!result.timedOut,
+        error: result.error || ""
+      });
+    }
+
+    runBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+
+  runBtn.addEventListener("click", run);
+  stopBtn.addEventListener("click", () => { cancelled = true; });
+</script>
+</body>
+</html>
